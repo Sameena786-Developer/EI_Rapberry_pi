@@ -1,20 +1,27 @@
 
-from ultralytics import YOLO
 import cv2
 import time
-import sys
+import signal
+import logging
+import threading
 from pathlib import Path
-import paho.mqtt.client as mqtt
 
-# ---------------- CONFIGURATION ----------------
+import paho.mqtt.client as mqtt
+from ultralytics import YOLO
+
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
 
 BASE_DIR = Path(__file__).resolve().parent
 
 MODEL_PATH = BASE_DIR / "best (1).pt"
 
-CAMERA_URL = "http://192.0.0.4:8080/video"
+# Change this if your mobile IP camera has a different IP
+CAMERA_URL = "http://192.168.0.4:8080/video"
 
-# Local Mosquitto MQTT Broker
+# Local Mosquitto broker running on Raspberry Pi
 BROKER = "127.0.0.1"
 PORT = 1883
 
@@ -22,279 +29,443 @@ TOPIC = "enerlytix/room1"
 CLIENT_ID = "EnerlytixYOLO-Room1"
 
 CONFIDENCE = 0.30
-NO_PERSON_TIME = 5
+IMAGE_SIZE = 640
 
+NO_PERSON_TIME = 5
 HEARTBEAT_INTERVAL = 5
 
-# Enable only if Raspberry Pi has a graphical display
+CAMERA_RETRY_INTERVAL = 3
+CAMERA_FAILURE_LIMIT = 5
+
+# Keep False for headless Raspberry Pi operation
 DISPLAY_WINDOW = False
 
 
-# ---------------- LOAD YOLO MODEL ----------------
+# =====================================================
+# LOGGING
+# =====================================================
 
-print("Loading YOLO model...")
-
-if not MODEL_PATH.exists():
-    print("ERROR: Model file not found:", MODEL_PATH)
-    sys.exit(1)
-
-model = YOLO(str(MODEL_PATH))
-
-print("YOLO model loaded successfully.")
-
-
-# ---------------- MQTT CONNECTION ----------------
-
-client = mqtt.Client(
-    callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
-    client_id=CLIENT_ID,
-    protocol=mqtt.MQTTv311
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s"
 )
 
-# Last Will: broker publishes OFF if Pi unexpectedly disconnects
-client.will_set(
-    TOPIC,
-    payload="OFF",
-    qos=1,
-    retain=False
-)
-
-print("Connecting to Mosquitto...")
-
-try:
-    client.connect(BROKER, PORT, 60)
-    client.loop_start()
-
-except Exception as e:
-    print("MQTT connection failed:", e)
-    sys.exit(1)
+log = logging.getLogger("ENERLYTIX")
 
 
-# Wait for MQTT connection
-connection_start = time.monotonic()
+# =====================================================
+# GLOBAL STATE
+# =====================================================
 
-while not client.is_connected():
+mqtt_connected = threading.Event()
+mqtt_reconnected = threading.Event()
+stop_event = threading.Event()
 
-    if time.monotonic() - connection_start > 10:
-        print("ERROR: MQTT connection timeout.")
-        client.loop_stop()
-        sys.exit(1)
+device_on = False
+last_person_time = None
+last_heartbeat_time = 0
 
-    time.sleep(0.2)
+camera = None
+camera_failures = 0
+last_camera_attempt = 0
 
-print("Mosquitto connected successfully.")
+
+# =====================================================
+# MQTT CALLBACKS
+# =====================================================
+
+def on_connect(client, userdata, flags, reason_code, properties):
+    global device_on
+
+    if reason_code.is_failure:
+        log.error("MQTT connection failed: %s", reason_code)
+        return
+
+    mqtt_connected.set()
+    mqtt_reconnected.set()
+
+    log.info("Connected to local MQTT broker")
+
+    client.subscribe(TOPIC, qos=1)
+
+    # Safe state whenever MQTT reconnects
+    client.publish(TOPIC, "OFF", qos=1, retain=True)
+
+    device_on = False
 
 
-# ---------------- MQTT PUBLISH FUNCTION ----------------
+def on_disconnect(client, userdata, disconnect_flags,
+                  reason_code, properties):
 
-def publish_state(state):
+    mqtt_connected.clear()
 
-    if not client.is_connected():
-        print("WARNING: MQTT disconnected. Command not sent.")
+    log.warning("MQTT disconnected: %s", reason_code)
+
+
+def publish_state(client, state):
+    global device_on
+
+    if not mqtt_connected.is_set():
+        log.warning("MQTT unavailable. Cannot publish %s", state)
         return False
 
     try:
-
         result = client.publish(
             TOPIC,
             state,
             qos=1,
-            retain=False
+            retain=True
         )
 
-        result.wait_for_publish(timeout=3)
+        if result.rc != mqtt.MQTT_ERR_SUCCESS:
+            log.error("MQTT publish failed: %s", result.rc)
+            return False
 
-        if result.is_published():
-            print("MQTT COMMAND SENT:", state)
-            return True
+        device_on = (state == "ON")
 
-        print("WARNING: MQTT publish not confirmed.")
+        log.info("ROOM SUPPLY: %s", state)
+        return True
+
+    except Exception:
+        log.exception("MQTT publishing error")
         return False
 
-    except Exception as e:
-        print("MQTT publish error:", e)
+
+# =====================================================
+# MQTT INITIALIZATION
+# =====================================================
+
+def setup_mqtt():
+
+    client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+        client_id=CLIENT_ID,
+        protocol=mqtt.MQTTv311
+    )
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+
+    # If this application unexpectedly disconnects,
+    # broker publishes OFF for safety.
+    client.will_set(
+        TOPIC,
+        payload="OFF",
+        qos=1,
+        retain=True
+    )
+
+    client.reconnect_delay_set(
+        min_delay=1,
+        max_delay=30
+    )
+
+    log.info("Starting MQTT connection...")
+
+    client.connect_async(
+        BROKER,
+        PORT,
+        keepalive=30
+    )
+
+    client.loop_start()
+
+    return client
+
+
+# =====================================================
+# CAMERA INITIALIZATION AND RECONNECTION
+# =====================================================
+
+def open_camera():
+
+    global camera, last_camera_attempt
+
+    current_time = time.time()
+
+    if current_time - last_camera_attempt < CAMERA_RETRY_INTERVAL:
         return False
 
+    last_camera_attempt = current_time
 
-# Initial OFF command
-publish_state("OFF")
+    if camera is not None:
+        camera.release()
+        camera = None
+
+    log.info("Connecting to IP camera...")
+
+    try:
+        # FFmpeg timeout options, where supported
+        params = [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 5000,
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC, 5000
+        ]
+
+        camera = cv2.VideoCapture(
+            CAMERA_URL,
+            cv2.CAP_FFMPEG,
+            params
+        )
+
+    except (TypeError, cv2.error):
+        # Compatibility fallback for OpenCV builds
+        camera = cv2.VideoCapture(CAMERA_URL)
+
+    if camera is not None and camera.isOpened():
+
+        log.info("Camera connected successfully")
+        return True
+
+    if camera is not None:
+        camera.release()
+
+    camera = None
+
+    log.warning("Camera connection failed. Will retry.")
+    return False
 
 
-# ---------------- CAMERA CONNECTION ----------------
+# =====================================================
+# MAIN APPLICATION
+# =====================================================
 
-cap = cv2.VideoCapture(CAMERA_URL)
+def main():
 
-if not cap.isOpened():
+    global device_on
+    global last_person_time
+    global last_heartbeat_time
+    global camera
+    global camera_failures
 
-    print("ERROR: Could not connect to camera.")
+    log.info("Starting ENERLYTIX AI")
 
-    publish_state("OFF")
+    # Load YOLO model
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(
+            f"YOLO model not found: {MODEL_PATH}"
+        )
 
-    cap.release()
-    client.loop_stop()
-    client.disconnect()
+    log.info("Loading YOLO model...")
+    model = YOLO(str(MODEL_PATH))
 
-    sys.exit(1)
+    log.info("YOLO model loaded successfully")
 
-print("Camera connected.")
-print("Starting person detection...")
-print("--------------------------------")
+    # Start MQTT
+    client = setup_mqtt()
 
+    last_heartbeat_time = time.time()
 
-# ---------------- CONTROL VARIABLES ----------------
+    try:
 
-device_on = False
-no_person_start = None
+        while not stop_event.is_set():
 
-last_heartbeat = time.monotonic()
+            now = time.time()
 
+            # -----------------------------------------
+            # MQTT RECONNECTION
+            # -----------------------------------------
 
-# ---------------- MAIN LOOP ----------------
+            if mqtt_reconnected.is_set():
 
-try:
+                mqtt_reconnected.clear()
 
-    while True:
+                device_on = False
+                last_person_time = None
 
-        ret, frame = cap.read()
+                log.info("MQTT connection restored")
 
-        if not ret:
+            # -----------------------------------------
+            # CAMERA CONNECTION
+            # -----------------------------------------
 
-            print("ERROR: Could not read camera frame.")
+            if camera is None:
 
-            if device_on:
+                if not open_camera():
 
-                if publish_state("OFF"):
+                    # Camera unavailable: room must stay OFF
+                    if device_on:
+                        publish_state(client, "OFF")
+
                     device_on = False
 
-            no_person_start = None
+                    # Continue sending OFF heartbeat
+                    if now - last_heartbeat_time >= HEARTBEAT_INTERVAL:
 
-            time.sleep(1)
-            continue
+                        publish_state(client, "OFF")
+                        last_heartbeat_time = now
 
+                    time.sleep(0.2)
+                    continue
 
-        # ---------------- YOLO DETECTION ----------------
+            # -----------------------------------------
+            # READ CAMERA FRAME
+            # -----------------------------------------
 
-        results = model.predict(
-            source=frame,
-            conf=CONFIDENCE,
-            imgsz=640,
-            classes=[0],
-            verbose=False
-        )
+            success, frame = camera.read()
 
-        person_detected = False
+            if not success or frame is None:
 
-        for result in results:
+                camera_failures += 1
 
-            if result.boxes is not None:
+                log.warning(
+                    "Camera frame failure: %d/%d",
+                    camera_failures,
+                    CAMERA_FAILURE_LIMIT
+                )
 
-                for box in result.boxes:
+                if camera_failures >= CAMERA_FAILURE_LIMIT:
 
-                    class_id = int(box.cls[0])
-                    confidence = float(box.conf[0])
+                    log.error("Camera lost. Turning room OFF.")
 
-                    if class_id == 0 and confidence >= CONFIDENCE:
-                        person_detected = True
+                    if device_on:
+                        publish_state(client, "OFF")
+
+                    device_on = False
+                    last_person_time = None
+
+                    camera.release()
+                    camera = None
+                    camera_failures = 0
+
+                time.sleep(0.2)
+                continue
+
+            camera_failures = 0
+
+            # -----------------------------------------
+            # YOLO PERSON DETECTION
+            # -----------------------------------------
+
+            try:
+
+                results = model.predict(
+                    frame,
+                    conf=CONFIDENCE,
+                    imgsz=IMAGE_SIZE,
+                    classes=[0],
+                    verbose=False
+                )
+
+                person_detected = False
+
+                for result in results:
+
+                    if result.boxes is not None:
+
+                        for box in result.boxes:
+
+                            if int(box.cls[0]) == 0:
+                                person_detected = True
+                                break
+
+                    if person_detected:
                         break
 
-                if person_detected:
-                    break
+            except Exception:
 
+                log.exception("YOLO detection error")
 
-        # ---------------- PERSON DETECTED ----------------
+                if device_on:
+                    publish_state(client, "OFF")
 
-        if person_detected:
+                device_on = False
+                last_person_time = None
 
-            no_person_start = None
+                time.sleep(1)
+                continue
 
-            if not device_on:
+            # -----------------------------------------
+            # ENERGY CONTROL LOGIC
+            # -----------------------------------------
 
-                if publish_state("ON"):
-                    device_on = True
-                    print("PERSON DETECTED -> DEVICE ON")
+            now = time.time()
+
+            if person_detected:
+
+                last_person_time = now
+
+                if not device_on:
+                    publish_state(client, "ON")
 
             else:
 
-                print("PERSON DETECTED")
+                if device_on and last_person_time is not None:
 
+                    elapsed = now - last_person_time
 
-        # ---------------- NO PERSON DETECTED ----------------
+                    if elapsed >= NO_PERSON_TIME:
 
-        else:
+                        publish_state(client, "OFF")
+                        last_person_time = None
 
-            print("NO PERSON DETECTED")
+            # -----------------------------------------
+            # HEARTBEAT EVERY 5 SECONDS
+            # -----------------------------------------
 
-            if no_person_start is None:
-                no_person_start = time.monotonic()
+            if now - last_heartbeat_time >= HEARTBEAT_INTERVAL:
 
-            elapsed = time.monotonic() - no_person_start
+                if device_on and person_detected:
+                    publish_state(client, "ON")
+                else:
+                    publish_state(client, "OFF")
 
-            if elapsed >= NO_PERSON_TIME:
+                last_heartbeat_time = now
 
-                if device_on:
+            # -----------------------------------------
+            # OPTIONAL DISPLAY
+            # -----------------------------------------
 
-                    if publish_state("OFF"):
-                        device_on = False
-                        print("ROOM EMPTY FOR 5 SECONDS -> DEVICE OFF")
+            if DISPLAY_WINDOW:
 
-                no_person_start = None
+                cv2.imshow("Enerlytix AI", frame)
 
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
 
-        # ---------------- HEARTBEAT ----------------
+    finally:
 
-        current_time = time.monotonic()
+        log.info("Shutting down Enerlytix AI")
 
-        if current_time - last_heartbeat >= HEARTBEAT_INTERVAL:
+        # Send OFF before stopping, if broker is available
+        if mqtt_connected.is_set():
+            publish_state(client, "OFF")
 
-            current_state = "ON" if device_on else "OFF"
+        if camera is not None:
+            camera.release()
+            camera = None
 
-            if publish_state(current_state):
-                last_heartbeat = current_time
-
-
-        # ---------------- DISPLAY ----------------
-
-        if DISPLAY_WINDOW:
-
-            annotated_frame = results[0].plot()
-
-            state_text = "DEVICE: ON" if device_on else "DEVICE: OFF"
-
-            cv2.putText(
-                annotated_frame,
-                state_text,
-                (20, 40),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1,
-                (0, 255, 0) if device_on else (0, 0, 255),
-                2
-            )
-
-            cv2.imshow("YOLO Person Detection", annotated_frame)
-
-            if cv2.waitKey(1) & 0xFF == ord("q"):
-                break
-
-
-# ---------------- CLEANUP ----------------
-
-except KeyboardInterrupt:
-
-    print("Program interrupted.")
-
-finally:
-
-    print("Turning device OFF...")
-
-    publish_state("OFF")
-
-    cap.release()
-
-    if DISPLAY_WINDOW:
         cv2.destroyAllWindows()
 
-    client.loop_stop()
-    client.disconnect()
+        client.disconnect()
+        client.loop_stop()
 
-    print("--------------------------------")
-    print("Program stopped.")
+        log.info("Application stopped safely")
+
+
+# =====================================================
+# SHUTDOWN HANDLING
+# =====================================================
+
+def handle_shutdown(signum, frame):
+
+    log.info("Shutdown signal received")
+    stop_event.set()
+
+
+signal.signal(signal.SIGTERM, handle_shutdown)
+signal.signal(signal.SIGINT, handle_shutdown)
+
+
+# =====================================================
+# APPLICATION ENTRY POINT
+# =====================================================
+
+if __name__ == "__main__":
+
+    try:
+        main()
+
+    except Exception:
+
+        log.exception("Fatal application error")
+        raise
